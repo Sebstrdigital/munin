@@ -47,11 +47,19 @@ podman compose ps   # or: docker compose ps
 
 ### 4. Apply database migrations
 
+Back up an existing database and stop all CLI, MCP, and ingest writers before
+upgrading. Apply migrations on the database host with the tracked runner:
+
 ```bash
-for f in sql/*.sql; do cat "$f" | podman exec -i munin-postgres psql -U munin -d munin; done
+bash scripts/migrate.sh --dry-run
+bash scripts/migrate.sh
 ```
 
-If using Docker, replace `podman exec` with `docker exec`.
+Update every installed client and restart MCP servers before resuming writes;
+older clients can still perform automatic semantic retirement.
+Migration 012 keeps every row but retires duplicate live rows with identical
+content and project, if such legacy duplicates exist. Review the backup before
+changing historical retirements; the migration does not restore them.
 
 ### 5. Install the CLI
 
@@ -99,6 +107,9 @@ To use munin with Claude Code, add this to your `~/.claude/.mcp.json`:
 |---------|---------|
 | `munin remember <text>` | Store a memory with optional tags and scope |
 | `munin recall <query>` | Semantic search over stored memories |
+| `munin replace <id> <text> --project <project>` | Explicitly replace a live memory |
+| `munin restore <id> --project <project>` | Restore a retired memory as a new live version |
+| `munin handoff list|get|save|complete` | Manage task handoffs by project and task ID |
 | `munin show [id]` | Display a specific memory or list all |
 | `munin forget [id]` | Delete a memory |
 | `munin projects` | List all projects in the memory store |
@@ -106,6 +117,34 @@ To use munin with Claude Code, add this to your `~/.claude/.mcp.json`:
 | `munin import <file>` | Bulk import memories from JSONL |
 | `munin doctor` | Self-diagnosis and health check |
 | `munin completion` | Generate shell completions (bash, zsh, fish) |
+
+
+### Memory and handoff workflow
+
+Semantic similarity is used for recall, never to discard or retire a new memory.
+Exact live duplicates are project-wide and leave existing metadata unchanged.
+Use `munin recall <query> --project <project> --history --json` to search history
+and `munin show <id> --json` to inspect lifecycle fields. History search is
+similarity-ranked, not a complete timeline. `forget` permanently deletes a row
+and can sever history links; use it only for intentional deletion.
+
+When provenance matters, record a `kind` such as `decision`, `verified` or
+`inference` and an evidence reference (file, commit, issue or document) in
+metadata or the thought text. Metadata is caller-supplied, not independently
+verified by Munin.
+
+For active tasks, list `munin handoff list --project <project>`, then use
+`munin handoff get <task-id> --project <project>` for exact lookup. Create with
+`munin handoff save <task-id> <content> --project <project>`; updates require
+`--revision <current-revision>`. Complete with `munin handoff complete <task-id>
+--project <project> --revision <current-revision>`. A stale revision fails rather
+than overwriting another agent's work. `list --all` includes completed tasks.
+MCP exposes corresponding tools. Pass project explicitly, especially for
+submodules or servers started outside the target repository.
+
+Save selective state, next actions, blockers and references at milestones and task
+switches. End hooks and prompts are reminders, not guaranteed capture. Check
+retrieved memories against current project evidence.
 
 ## Architecture
 
@@ -115,7 +154,9 @@ cli/ ─┐
 mcp/ ─┘          └> llama.cpp embed
 ```
 
-The `core/` module is the single source of truth. The CLI and MCP server are thin wrappers around core functions. The database remains "dumb" — embeddings are computed client-side and passed as vectors. All memories are stored in a single `thoughts` table with metadata filters for project, scope, and tags.
+The `core/` module is the single source of truth. CLI and MCP share it; embeddings
+are computed client-side. Memories live in `thoughts`; task handoffs use a
+separate PostgreSQL table for exact task lookup and revision checks.
 
 ## Further reading
 

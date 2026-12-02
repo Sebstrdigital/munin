@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from munin.core.chunker import Chunk, chunk_markdown
 from munin.core.config import MuninConfig, load
@@ -44,12 +44,10 @@ class IngestResult:
 
 @dataclass
 class _PendingChunk:
-    """Internal record for a chunk that passed fingerprint filtering and needs embedding."""
+    """Internal record for a changed or new chunk that needs embedding."""
 
     chunk: Chunk
-    rel_path: str
-    fingerprint: str
-    existing_id: int | None
+    existing_id: UUID | None
     project: str
     scope: str | None
     tags: list[str]
@@ -74,10 +72,10 @@ def ingest(
     """Ingest all sources from a manifest.
 
     Embedding requests are batched across all chunks that need updating in a
-    single pass: fingerprints are checked first (SELECTs), then all contents
+    single pass: exact live contents are checked first (SELECTs), then all contents
     that need (re-)embedding are sent to embed_batch_fn in one call (or in
     batches of config.embed_batch_size handled internally by embed_batch),
-    then vectors are mapped back for upsert.
+    then vectors are mapped back for atomic, history-preserving writes.
 
     Args:
         sources_path: Path to sources.toml. Defaults to ~/.config/munin/sources.toml
@@ -180,14 +178,13 @@ def ingest(
                         pool = get_pool(cfg)
                         pool.open(wait=True)
 
-                    # Pass 1: fingerprint-check all chunks for this file.
+                    # Pass 1: compare exact live content for this source.
                     # Collect those that need (re-)embedding into pending list;
                     # skip unchanged chunks without touching the embed server.
                     pending: list[_PendingChunk] = []
 
                     for chunk in chunks:
                         rel_path = _relativize(file_path, source.path)
-                        fingerprint = hashlib.md5(chunk.content.encode()).hexdigest()
                         metadata: dict[str, Any] = {
                             "source_path": rel_path,
                             "heading": chunk.heading,
@@ -200,11 +197,13 @@ def ingest(
                                     # not by content fingerprint — so changed content
                                     # is detected as an update rather than a new insert.
                                     cur.execute(
-                                        "SELECT id, content_fingerprint"
+                                        "SELECT id, content"
                                         " FROM thoughts"
                                         " WHERE project = %s"
                                         "   AND metadata->>'source_path' = %s"
                                         "   AND metadata->>'heading' = %s"
+                                        "   AND superseded_by IS NULL"
+                                        "   AND valid_to IS NULL"
                                         " LIMIT 1",
                                         (
                                             source.project,
@@ -215,11 +214,11 @@ def ingest(
                                     row = cur.fetchone()
 
                             existing_id = row[0] if row is not None else None
-                            existing_fingerprint = row[1] if row is not None else None
+                            existing_content = row[1] if row is not None else None
 
                             if (
                                 existing_id is not None
-                                and existing_fingerprint == fingerprint
+                                and existing_content == chunk.content
                             ):
                                 # Content unchanged — skip WITHOUT making any
                                 # embedding HTTP call.
@@ -229,8 +228,6 @@ def ingest(
                             pending.append(
                                 _PendingChunk(
                                     chunk=chunk,
-                                    rel_path=rel_path,
-                                    fingerprint=fingerprint,
                                     existing_id=existing_id,
                                     project=source.project,
                                     scope=source.scope,
@@ -241,7 +238,7 @@ def ingest(
                             )
                         except Exception as e:
                             logger.warning(
-                                "Failed fingerprint check for chunk %s: %s",
+                                "Failed live content check for chunk %s: %s",
                                 file_path,
                                 e,
                             )
@@ -288,28 +285,14 @@ def ingest(
                             with pool.connection() as conn:
                                 with conn.transaction():
                                     with conn.cursor() as cur:
-                                        # DR-006 + DR-007: single connection for
-                                        # DELETE and upsert to keep both atomic.
-                                        # upsert_thought ON CONFLICT only updates
-                                        # tags/metadata — not content or embedding —
-                                        # so a DELETE before upsert is still required
-                                        # when content changed.
-                                        if p.existing_id is not None:
-                                            logger.debug(
-                                                "ingest: updating changed chunk"
-                                                " path=%s heading=%s",
-                                                p.rel_path,
-                                                p.chunk.heading,
-                                            )
-                                            cur.execute(
-                                                "DELETE FROM thoughts"
-                                                " WHERE id = %s",
-                                                (p.existing_id,),
-                                            )
+                                        # Recheck source identity under the same
+                                        # project lock as remember/replace/restore.
+                                        # Changed chunks retire their prior version;
+                                        # exact live duplicates remain untouched.
                                         cur.execute(
-                                            "SELECT upsert_thought("
+                                            "SELECT ingest_thought("
                                             "%s, %s::vector,"
-                                            " %s, %s, %s, %s::jsonb)",
+                                            " %s, %s, %s, %s::jsonb, %s)",
                                             (
                                                 p.chunk.content,
                                                 vec_str,
@@ -317,6 +300,7 @@ def ingest(
                                                 p.scope,
                                                 p.tags,
                                                 json.dumps(p.metadata),
+                                                p.existing_id,
                                             ),
                                         )
                                         cur.fetchone()

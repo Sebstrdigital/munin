@@ -1,214 +1,196 @@
-"""Integration tests for P2-2: supersession / conflict handling.
-
-Requires postgres on localhost:5433 and embed server on localhost:8088.
-Run: MUNIN_PG_DB=munin_test pytest tests/integration/test_supersession.py -v
-"""
+"""Integration tests for explicit, non-destructive thought lifecycle operations."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
 from munin.core.config import MuninConfig
-from munin.core.memory import recall, remember, show
+from munin.core.db import get_pool
+from munin.core.errors import MuninError
+from munin.core.memory import recall, remember, replace, restore, show
 
-# ---------------------------------------------------------------------------
-# Config helpers
-# ---------------------------------------------------------------------------
+_PROJECT = "pytest_lifecycle"
 
-def _cfg_supersede_on(base: MuninConfig) -> MuninConfig:
-    """Return a config with supersession enabled at a low threshold (0.3)
-    so even moderately similar thoughts trigger supersession in tests."""
-    return MuninConfig(
-        db_url=base.db_url,
-        embed_url=base.embed_url,
-        embed_dim=base.embed_dim,
-        default_limit=base.default_limit,
-        embed_batch_size=base.embed_batch_size,
-        # Dedup at high threshold (0.9999) so we never hit the exact-dup path
-        # during these tests — we want the supersession path, not the skip path.
-        remember_dedup_enabled=True,
-        remember_dedup_threshold=0.9999,
-        remember_supersede_enabled=True,
-        remember_supersede_threshold=0.30,
+
+def test_similar_writes_never_retire_or_merge(cfg: MuninConfig) -> None:
+    old_id = remember("We use PostgreSQL for storage", project=_PROJECT, config=cfg)
+    new_id = remember("We use SQLite for storage", project=_PROJECT, config=cfg)
+    assert old_id != new_id
+    for thought_id in (old_id, new_id):
+        thought = show(thought_id, config=cfg)
+        assert thought is not None
+        assert thought.status == "live"
+
+
+def test_explicit_replacement_preserves_original_and_inherits_metadata(
+    cfg: MuninConfig,
+) -> None:
+    old_id = remember(
+        "Database is PostgreSQL", project=_PROJECT, scope="decision",
+        tags=["db"], metadata={"source": "design"}, config=cfg,
     )
+    before = show(old_id, config=cfg)
+    new_id = replace(old_id, "Database is SQLite", project=_PROJECT, config=cfg)
+    old = show(old_id, config=cfg)
+    new = show(new_id, config=cfg)
+    assert before is not None and old is not None and new is not None
+    assert old.content == before.content
+    assert old.metadata == before.metadata
+    assert old.created_at == before.created_at
+    assert old.valid_from == before.valid_from
+    assert old.superseded_by == new_id
+    assert old.valid_to is not None
+    assert new.status == "live"
+    assert new.scope == before.scope
+    assert new.tags == before.tags
+    assert new.metadata == before.metadata
+    results = recall("Database", project=_PROJECT, threshold=-1, config=cfg)
+    assert old_id not in {r.id for r in results}
+    assert new_id in {r.id for r in results}
 
 
-def _cfg_supersede_off(base: MuninConfig) -> MuninConfig:
-    """Return a config with supersession disabled."""
-    return MuninConfig(
-        db_url=base.db_url,
-        embed_url=base.embed_url,
-        embed_dim=base.embed_dim,
-        default_limit=base.default_limit,
-        embed_batch_size=base.embed_batch_size,
-        remember_dedup_enabled=False,
-        remember_supersede_enabled=False,
+def test_exact_duplicate_leaves_all_existing_metadata_untouched(cfg: MuninConfig) -> None:
+    thought_id = remember(
+        "Identical bytes", project=_PROJECT, scope="decision",
+        tags=["original"], metadata={"source": "original"}, config=cfg,
     )
+    before = show(thought_id, config=cfg)
+    duplicate = remember(
+        "Identical bytes", project=_PROJECT, scope="different",
+        tags=["different"], metadata={"source": "different"}, config=cfg,
+    )
+    assert duplicate == thought_id
+    assert show(thought_id, config=cfg) == before
+    other = remember("Identical bytes", project="pytest_other", config=cfg)
+    assert other != thought_id
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
+def test_retired_content_can_be_saved_as_new_version(cfg: MuninConfig) -> None:
+    old_id = remember("Original content", project=_PROJECT, config=cfg)
+    successor = replace(old_id, "Updated content", project=_PROJECT, config=cfg)
+    before = show(old_id, config=cfg)
+    saved = remember("Original content", project=_PROJECT, config=cfg)
+    assert saved not in {old_id, successor}
+    assert show(old_id, config=cfg) == before
+    assert show(saved, config=cfg).status == "live"
 
-class TestSupersession:
-    """P2-2 acceptance criteria."""
 
-    def test_updating_decision_retires_old_from_default_recall(
-        self, cfg: MuninConfig
-    ) -> None:
-        """(a) Updating a decision retires the old row from default recall.
+def test_restore_copies_history_without_changing_successor(cfg: MuninConfig) -> None:
+    old_id = remember(
+        "Original restored content", project=_PROJECT,
+        metadata={"source": "original"}, config=cfg,
+    )
+    successor = replace(old_id, "Successor stays live", project=_PROJECT, config=cfg)
+    old_before = show(old_id, config=cfg)
+    successor_before = show(successor, config=cfg)
+    restored_id = restore(old_id, project=_PROJECT, config=cfg)
+    restored = show(restored_id, config=cfg)
+    assert restored is not None and restored.status == "live"
+    assert restored_id not in {old_id, successor}
+    assert restored.content == old_before.content
+    assert restored.metadata == {"source": "original", "restored_from": str(old_id)}
+    assert show(old_id, config=cfg) == old_before
+    assert show(successor, config=cfg) == successor_before
+    with pytest.raises(MuninError, match="conflicts"):
+        restore(old_id, project=_PROJECT, config=cfg)
+    assert show(old_id, config=cfg) == old_before
 
-        Store an old architectural decision, then store a conflicting new one.
-        With supersession on and a low threshold (0.30), the old row should be
-        marked superseded_by = new_id and excluded from match_thoughts output.
-        """
-        scfg = _cfg_supersede_on(cfg)
-        proj = "pytest_supersession"
 
-        old_id = remember(
-            "We use PostgreSQL as the primary database",
-            project=proj,
-            config=scfg,
+def test_invalid_lifecycle_targets_fail_without_changes(cfg: MuninConfig) -> None:
+    old_id = remember("Live target", project=_PROJECT, config=cfg)
+    with pytest.raises(MuninError, match="already live"):
+        restore(old_id, project=_PROJECT, config=cfg)
+    with pytest.raises(MuninError, match="not found in project"):
+        replace(old_id, "Cross project", project="pytest_other", config=cfg)
+    with pytest.raises(MuninError, match="not found in project"):
+        restore(old_id, project="pytest_other", config=cfg)
+    with pytest.raises(MuninError, match="not found in project"):
+        restore(uuid4(), project=_PROJECT, config=cfg)
+    successor = replace(old_id, "Updated target", project=_PROJECT, config=cfg)
+    before = show(old_id, config=cfg)
+    with pytest.raises(MuninError, match="retired"):
+        replace(old_id, "Stale update", project=_PROJECT, config=cfg)
+    assert show(old_id, config=cfg) == before
+    assert show(successor, config=cfg).status == "live"
+
+
+def test_replacement_conflict_rolls_back_and_same_content_is_noop(
+    cfg: MuninConfig,
+) -> None:
+    old_id = remember("Source content", project=_PROJECT, config=cfg)
+    conflict_id = remember("Conflicting live content", project=_PROJECT, config=cfg)
+    before = show(old_id, config=cfg)
+    conflict_before = show(conflict_id, config=cfg)
+    with pytest.raises(MuninError, match="conflicts"):
+        replace(old_id, "Conflicting live content", project=_PROJECT, config=cfg)
+    assert replace(old_id, "Source content", project=_PROJECT, config=cfg) == old_id
+    assert show(old_id, config=cfg) == before
+    assert show(conflict_id, config=cfg) == conflict_before
+
+
+def test_concurrent_duplicates_return_one_live_id(cfg: MuninConfig) -> None:
+    def save(index: int):
+        return remember(
+            "Concurrent exact bytes", project=_PROJECT,
+            metadata={"writer": index}, config=cfg,
         )
 
-        new_id = remember(
-            "We use SQLite as the primary database",
-            project=proj,
-            config=scfg,
-        )
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        ids = list(executor.map(save, range(4)))
+    assert len(set(ids)) == 1
+    assert show(ids[0], config=cfg).status == "live"
 
-        # They must be distinct rows.
-        assert old_id != new_id
 
-        # Default recall must NOT return the old (superseded) thought.
-        results = recall("primary database", project=proj, config=scfg)
-        returned_ids = {r.id for r in results}
-        assert old_id not in returned_ids, (
-            f"Superseded thought {old_id} appeared in default recall"
-        )
-        # The new thought should appear.
-        assert new_id in returned_ids, (
-            f"New thought {new_id} missing from recall results"
-        )
+def test_concurrent_replacements_reject_losing_stale_writer(cfg: MuninConfig) -> None:
+    old_id = remember("Concurrent source", project=_PROJECT, config=cfg)
 
-    def test_retired_row_fetchable_by_id(self, cfg: MuninConfig) -> None:
-        """(b) The retired row is still fetchable via show(id)."""
-        scfg = _cfg_supersede_on(cfg)
-        proj = "pytest_supersession"
+    def update(content: str):
+        try:
+            return replace(old_id, content, project=_PROJECT, config=cfg)
+        except MuninError:
+            return None
 
-        old_id = remember(
-            "The cache layer uses Redis",
-            project=proj,
-            config=scfg,
-        )
-        _new_id = remember(
-            "The cache layer uses Memcached",
-            project=proj,
-            config=scfg,
-        )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(update, ["First new value", "Second new value"]))
+    winners = [result for result in results if result is not None]
+    assert len(winners) == 1
+    assert show(old_id, config=cfg).superseded_by == winners[0]
+    assert show(winners[0], config=cfg).status == "live"
 
-        # show() bypasses the superseded_by filter — must return the old thought.
-        thought = show(old_id, config=scfg)
-        assert thought is not None, f"Retired thought {old_id} not fetchable by id"
-        assert thought.id == old_id
-        assert "Redis" in thought.content
 
-    def test_retired_row_has_superseded_by_set(self, cfg: MuninConfig) -> None:
-        """(b-ext) The retired row has superseded_by pointing to the new thought."""
-        from munin.core.db import get_pool
+def test_concurrent_restores_create_one_copy_without_touching_successor(
+    cfg: MuninConfig,
+) -> None:
+    old_id = remember("Restore race source", project=_PROJECT, config=cfg)
+    successor = replace(old_id, "Unchanged successor", project=_PROJECT, config=cfg)
+    before = show(successor, config=cfg)
 
-        scfg = _cfg_supersede_on(cfg)
-        proj = "pytest_supersession"
+    def copy_retired(_: int):
+        try:
+            return restore(old_id, project=_PROJECT, config=cfg)
+        except MuninError as exc:
+            assert "conflicts" in str(exc)
+            return None
 
-        old_id = remember(
-            "Authentication uses JWT tokens",
-            project=proj,
-            config=scfg,
-        )
-        new_id = remember(
-            "Authentication uses session cookies",
-            project=proj,
-            config=scfg,
-        )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(copy_retired, range(2)))
+    assert sum(result is not None for result in results) == 1
+    assert show(successor, config=cfg) == before
 
-        pool = get_pool(scfg)
-        pool.open(wait=True)
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT superseded_by FROM thoughts WHERE id = %s",
-                    (old_id,),
-                )
-                row = cur.fetchone()
 
-        assert row is not None
-        assert row[0] == new_id, (
-            f"Expected superseded_by={new_id}, got {row[0]}"
-        )
-
-    def test_flag_off_no_supersession(self, cfg: MuninConfig) -> None:
-        """(c) With remember_supersede_enabled=False, no row is retired."""
-        from munin.core.db import get_pool
-
-        scfg = _cfg_supersede_off(cfg)
-        proj = "pytest_supersession"
-
-        old_id = remember(
-            "Logging uses structured JSON format",
-            project=proj,
-            config=scfg,
-        )
-        _new_id = remember(
-            "Logging uses plain text format",
-            project=proj,
-            config=scfg,
-        )
-
-        pool = get_pool(scfg)
-        pool.open(wait=True)
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT superseded_by FROM thoughts WHERE id = %s",
-                    (old_id,),
-                )
-                row = cur.fetchone()
-
-        assert row is not None
-        assert row[0] is None, (
-            f"superseded_by should be NULL when flag is off, got {row[0]}"
-        )
-
-    def test_row_count_preserved(self, cfg: MuninConfig) -> None:
-        """Migration must preserve row count — no rows lost on supersession."""
-        from munin.core.db import get_pool
-
-        scfg = _cfg_supersede_on(cfg)
-        proj = "pytest_supersession"
-
-        pool = get_pool(scfg)
-        pool.open(wait=True)
-
-        def _count() -> int:
-            with pool.connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT COUNT(*) FROM thoughts WHERE project = %s", (proj,)
-                    )
-                    row = cur.fetchone()
-                    return int(row[0]) if row else 0
-
-        before = _count()
-        _old = remember(
-            "Deployment targets AWS ECS",
-            project=proj,
-            config=scfg,
-        )
-        _new = remember(
-            "Deployment targets Google Cloud Run",
-            project=proj,
-            config=scfg,
-        )
-        after = _count()
-
-        # Both rows must exist (supersession is a soft update, never a delete).
-        assert after == before + 2, (
-            f"Expected {before + 2} rows, got {after} — supersession must not delete"
-        )
+def test_migration_rerun_preserves_history_and_metadata(cfg: MuninConfig) -> None:
+    old_id = remember("Before rerun", project=_PROJECT, config=cfg)
+    successor = replace(old_id, "After rerun", project=_PROJECT, config=cfg)
+    old_before = show(old_id, config=cfg)
+    new_before = show(successor, config=cfg)
+    migration = Path(__file__).resolve().parents[2] / "sql" / "012_safe_lifecycle.sql"
+    pool = get_pool(cfg)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(migration.read_text())
+            cur.execute(migration.read_text())
+    assert show(old_id, config=cfg) == old_before
+    assert show(successor, config=cfg) == new_before

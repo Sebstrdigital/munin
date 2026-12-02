@@ -130,7 +130,7 @@ def _make_pool_mock(fetchone_return: tuple | None) -> MagicMock:
 
 
 def test_new_chunk_stored(tmp_path: Path) -> None:
-    """SELECT returns None → embed called → upsert_thought called → chunks_stored=1."""
+    """A new chunk is embedded and stored through the atomic ingestion RPC."""
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
     (docs_dir / "note.md").write_text("# Hello\n\nSome content.")
@@ -160,24 +160,21 @@ project = "proj"
     assert result.chunks_skipped == 0
     mock_embed.assert_called_once()
 
-    # Cursor calls: SELECT then upsert_thought (no DELETE)
+    # Cursor calls: live source lookup followed by atomic ingest.
     mock_conn = mock_pool.connection.return_value.__enter__.return_value
     mock_cur = mock_conn.cursor.return_value.__enter__.return_value
     execute_calls = mock_cur.execute.call_args_list
     sql_stmts = [str(c.args[0]) for c in execute_calls]
     assert any("SELECT" in s and "thoughts" in s for s in sql_stmts)
-    assert any("upsert_thought" in s for s in sql_stmts)
+    assert any("ingest_thought" in s for s in sql_stmts)
     assert not any("DELETE" in s for s in sql_stmts)
 
 
 def test_unchanged_chunk_skipped(tmp_path: Path) -> None:
-    """Matching fingerprint → embed NOT called, upsert NOT called, chunks_skipped=1.
+    """Exact live content is skipped before any embedding or lifecycle write.
 
-    US-005: fingerprint check now runs BEFORE embed, so unchanged chunks make
-    zero embedding HTTP calls.
+    Unchanged chunks make zero embedding HTTP calls.
     """
-    import hashlib
-
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
     content = "# Hello\n\nSome content."
@@ -191,15 +188,13 @@ globs = ["**/*.md"]
 project = "proj"
 """)
 
-    # Derive the fingerprint the ingest code will produce so the SELECT row
-    # looks like an exact match.
+    # Compare full chunk content rather than trusting a hash.
     from munin.core.chunker import chunk_markdown
 
     chunks = chunk_markdown(content, "note.md")
     assert chunks, "chunker produced no chunks"
-    fingerprint = hashlib.md5(chunks[0].content.encode()).hexdigest()
 
-    mock_pool = _make_pool_mock(fetchone_return=(42, fingerprint))
+    mock_pool = _make_pool_mock(fetchone_return=(42, chunks[0].content))
 
     with (
         patch("munin.core.ingest._load_sources") as mock_load,
@@ -217,17 +212,17 @@ project = "proj"
     # US-005: embed must NOT be called for unchanged content.
     mock_embed.assert_not_called()
 
-    # upsert_thought and DELETE must NOT appear — chunk was skipped.
+    # Neither a lifecycle write nor a DELETE appears for unchanged content.
     mock_conn = mock_pool.connection.return_value.__enter__.return_value
     mock_cur = mock_conn.cursor.return_value.__enter__.return_value
     execute_calls = mock_cur.execute.call_args_list
     sql_stmts = [str(c.args[0]) for c in execute_calls]
-    assert not any("upsert_thought" in s for s in sql_stmts)
+    assert not any("ingest_thought" in s for s in sql_stmts)
     assert not any("DELETE" in s for s in sql_stmts)
 
 
 def test_changed_chunk_updated(tmp_path: Path) -> None:
-    """Different fingerprint → embed called → DELETE → upsert_thought, chunks_stored=1."""
+    """Changed chunks use an atomic versioned write, never a DELETE."""
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
     (docs_dir / "note.md").write_text("# Hello\n\nUpdated content.")
@@ -263,8 +258,13 @@ project = "proj"
     execute_calls = mock_cur.execute.call_args_list
     sql_stmts = [str(c.args[0]) for c in execute_calls]
     assert any("SELECT" in s and "thoughts" in s for s in sql_stmts)
-    assert any("DELETE" in s for s in sql_stmts)
-    assert any("upsert_thought" in s for s in sql_stmts)
+    assert not any("DELETE" in s for s in sql_stmts)
+    assert any("ingest_thought" in s for s in sql_stmts)
+    lookup = next(s for s in sql_stmts if "FROM thoughts" in s)
+    assert "superseded_by IS NULL" in lookup
+    assert "valid_to IS NULL" in lookup
+    write_call = next(c for c in execute_calls if "ingest_thought" in c.args[0])
+    assert write_call.args[1][-1] == 99
 
 
 def test_multi_chunk_batches_embed_calls(tmp_path: Path) -> None:
@@ -337,8 +337,6 @@ def test_unchanged_chunks_excluded_from_batch(tmp_path: Path) -> None:
     Unchanged chunks must be skipped before embedding; the batch must contain
     only the contents that actually need (re-)embedding.
     """
-    import hashlib
-
     from munin.core.chunker import chunk_markdown
 
     content = "# Doc\n\n## Section A\n\nContent A.\n\n## Section B\n\nContent B.\n"
@@ -357,13 +355,13 @@ project = "proj"
     produced_chunks = chunk_markdown(content, "mixed.md")
     assert len(produced_chunks) >= 2, "Need at least 2 chunks for this test"
 
-    # First chunk is unchanged (matching fingerprint); second is new (None).
-    first_fp = hashlib.md5(produced_chunks[0].content.encode()).hexdigest()
+    # First chunk has identical content; second is new (None).
+    first_content = produced_chunks[0].content
 
     # fetchone is called:
-    #   - once per chunk in pass-1 (fingerprint SELECT): (42, first_fp) then None
-    #   - once in pass-3 after upsert_thought to consume the stored result: None
-    fetchone_results = iter([(42, first_fp), None, None])
+    #   - once per chunk in pass-1: (42, first_content) then None
+    #   - once in pass-3 to consume the ingestion RPC result: None
+    fetchone_results = iter([(42, first_content), None, None])
 
     mock_cur = MagicMock()
     mock_cur.fetchone.side_effect = lambda: next(fetchone_results)

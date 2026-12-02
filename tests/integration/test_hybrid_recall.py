@@ -74,10 +74,7 @@ def test_hit_count_recent_thought_ranks_above_stale(cfg: MuninConfig) -> None:
     hot_content = "database indexing strategy with B-tree and hash indexes"
     cold_content = "database indexing approach using B-tree and hash structures"
 
-    # Build a no-MMR config derived from the session config.
-    # Supersession is also disabled so both near-duplicate indexing thoughts
-    # are retained as distinct rows (the test verifies hit_count/recency ranking
-    # over two co-existing similar thoughts — exactly what supersession would prevent).
+    # Disable MMR and reranking to isolate the hybrid ranking signals.
     no_mmr_cfg = MuninConfig(
         db_url=cfg.db_url,
         embed_url=cfg.embed_url,
@@ -94,13 +91,6 @@ def test_hit_count_recent_thought_ranks_above_stale(cfg: MuninConfig) -> None:
         # reorder the two near-duplicate indexing thoughts and mask the
         # hit_count / recency ranking under test.
         recall_rerank_enabled=False,
-        remember_supersede_enabled=False,
-        # P3-2/P3-3: disable dedup so both near-duplicate "database indexing"
-        # thoughts are retained as distinct rows even after the Gemma model
-        # upgrade (Gemma embeds them at cosine >= 0.95, triggering the dedup
-        # gate and silently skipping the second insert — same fix rationale as
-        # the supersession and reranker disable above).
-        remember_dedup_enabled=False,
     )
 
     # Insert both thoughts (embeddings computed, rows created).

@@ -6,12 +6,14 @@ import functools
 import sys
 import traceback
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import TextContent
 
+import munin.core.handoff as handoff
 import munin.core.memory as memory
 from munin.core.config import load as _load_config
 from munin.core.db import get_pool as _get_pool
@@ -43,7 +45,11 @@ def _handle_errors(func: F) -> F:
             return _error_response("db_unreachable", str(e), "run `podman compose up -d`")
         except MuninEmbedError as e:
             return _error_response("embed_unreachable", str(e), "check llama.cpp container")
+        except handoff.HandoffConflictError as e:
+            return _error_response("conflict", str(e))
         except MuninError as e:
+            return _error_response("validation_error", str(e))
+        except ValueError as e:
             return _error_response("validation_error", str(e))
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
@@ -136,10 +142,15 @@ def recall(
                 "project": r.project,
                 "scope": r.scope,
                 "tags": r.tags,
+                "metadata": r.metadata,
                 "similarity": r.similarity,
                 "fused_score": r.fused_score,
                 "rerank_score": r.rerank_score,
                 "created_at": r.created_at.isoformat(),
+                "status": r.status,
+                "valid_from": r.valid_from.isoformat() if r.valid_from else None,
+                "superseded_by": str(r.superseded_by) if r.superseded_by else None,
+                "valid_to": r.valid_to.isoformat() if r.valid_to else None,
             }
             for r in results
         ],
@@ -176,6 +187,7 @@ def show(thought_id: str) -> dict[str, object]:
         "metadata": thought.metadata,
         "created_at": thought.created_at.isoformat(),
         "updated_at": thought.updated_at.isoformat(),
+        "status": thought.status,
         # B1: lifecycle fields — None means live/active row.
         "superseded_by": str(thought.superseded_by) if thought.superseded_by is not None else None,
         "valid_from": thought.valid_from.isoformat() if thought.valid_from is not None else None,
@@ -191,6 +203,59 @@ def forget(thought_id: str) -> dict[str, object]:
     if not deleted:
         return {"error": {"code": "not_found", "message": f"Thought {thought_id} not found"}}
     return {"deleted": True, "id": thought_id}
+
+
+@mcp.tool()
+@_handle_errors
+def replace(thought_id: str, content: str, project: str) -> dict[str, str]:
+    """Explicitly replace a live thought in project, preserving its history."""
+    return {"id": str(memory.replace(thought_id, content, project=project))}
+
+
+@mcp.tool()
+@_handle_errors
+def restore(thought_id: str, project: str) -> dict[str, str]:
+    """Restore a retired thought as a new live version."""
+    return {"id": str(memory.restore(thought_id, project=project))}
+
+
+@mcp.tool()
+@_handle_errors
+def list_handoffs(project: str, include_completed: bool = False) -> list[dict[str, Any]]:
+    """List project handoffs using exact lookup, independent of semantic recall."""
+    return [asdict(item) for item in handoff.list_handoffs(
+        project, include_completed=include_completed
+    )]
+
+
+@mcp.tool()
+@_handle_errors
+def get_handoff(project: str, task_id: str) -> dict[str, Any]:
+    """Get a project handoff by exact task ID."""
+    item = handoff.get_handoff(project, task_id)
+    if item is None:
+        return _error_response("not_found", "Handoff not found")
+    return asdict(item)
+
+
+@mcp.tool()
+@_handle_errors
+def save_handoff(
+    project: str, task_id: str, content: str, expected_revision: int | None = None
+) -> dict[str, Any]:
+    """Create a handoff, or update it using the revision returned by get/list."""
+    return asdict(handoff.save_handoff(
+        project, task_id, content, expected_revision=expected_revision
+    ))
+
+
+@mcp.tool()
+@_handle_errors
+def complete_handoff(project: str, task_id: str, expected_revision: int) -> dict[str, Any]:
+    """Mark a handoff completed using its current revision."""
+    return asdict(handoff.complete_handoff(
+        project, task_id, expected_revision=expected_revision
+    ))
 
 
 @mcp.tool()

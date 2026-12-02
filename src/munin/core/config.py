@@ -32,22 +32,6 @@ _DEFAULTS: dict[str, str | int | float | bool] = {
     # recall_mmr_lambda:  trade-off between relevance (1.0) and diversity (0.0); default 0.7
     "recall_mmr_enabled": True,
     "recall_mmr_lambda": 0.7,
-    # Semantic near-duplicate detection on write (P2-1).
-    # remember_dedup_enabled: when True, ANN-check before insert and skip/merge if
-    #   the top in-project hit exceeds remember_dedup_threshold.
-    # remember_dedup_threshold: cosine similarity cutoff; >= this value => skip (default 0.95)
-    "remember_dedup_enabled": True,
-    "remember_dedup_threshold": 0.95,
-    # Supersession / conflict handling on write (P2-2).
-    # remember_supersede_enabled: when True, a new thought that is similar-but-not-a-dup
-    #   (similarity in [remember_supersede_threshold, remember_dedup_threshold)) retires the
-    #   older row by setting superseded_by = new.id.  The retired row stays in the DB but
-    #   is excluded from default recall (match_thoughts WHERE superseded_by IS NULL).
-    # remember_supersede_threshold: lower bound of the similarity window that triggers
-    #   supersession (default 0.80).  Below this the new thought is treated as genuinely
-    #   new and no row is retired.
-    "remember_supersede_enabled": True,
-    "remember_supersede_threshold": 0.80,
     # Bi-temporal history mode (P2-3).
     # recall_include_history: when True, the recall() function bypasses the valid_to IS NULL
     #   filter and returns superseded/expired rows alongside live rows, enabling point-in-time
@@ -85,10 +69,6 @@ _ENV_MAP: dict[str, str] = {
     "recall_rrf_k": "MUNIN_RECALL_RRF_K",
     "recall_mmr_enabled": "MUNIN_RECALL_MMR_ENABLED",
     "recall_mmr_lambda": "MUNIN_RECALL_MMR_LAMBDA",
-    "remember_dedup_enabled": "MUNIN_REMEMBER_DEDUP_ENABLED",
-    "remember_dedup_threshold": "MUNIN_REMEMBER_DEDUP_THRESHOLD",
-    "remember_supersede_enabled": "MUNIN_REMEMBER_SUPERSEDE_ENABLED",
-    "remember_supersede_threshold": "MUNIN_REMEMBER_SUPERSEDE_THRESHOLD",
     "recall_include_history": "MUNIN_RECALL_INCLUDE_HISTORY",
     "recall_rerank_enabled": "MUNIN_RECALL_RERANK_ENABLED",
     "rerank_url": "MUNIN_RERANK_URL",
@@ -102,10 +82,10 @@ _INT_FIELDS = {
 }
 _FLOAT_FIELDS = {
     "recall_w_rrf", "recall_w_recency", "recall_w_hits",
-    "recall_mmr_lambda", "remember_dedup_threshold", "remember_supersede_threshold",
+    "recall_mmr_lambda",
 }
 _BOOL_FIELDS = {
-    "recall_mmr_enabled", "remember_dedup_enabled", "remember_supersede_enabled",
+    "recall_mmr_enabled",
     "recall_include_history", "recall_rerank_enabled",
 }
 
@@ -125,12 +105,6 @@ class MuninConfig:
     # MMR diversity re-ranking (US-004)
     recall_mmr_enabled: bool = True
     recall_mmr_lambda: float = 0.7
-    # Semantic near-duplicate detection on write (P2-1)
-    remember_dedup_enabled: bool = True
-    remember_dedup_threshold: float = 0.95
-    # Supersession / conflict handling on write (P2-2)
-    remember_supersede_enabled: bool = True
-    remember_supersede_threshold: float = 0.80
     # Bi-temporal history mode (P2-3)
     recall_include_history: bool = False
     # Cross-encoder reranker sidecar (P2-4 / P3-fix)
@@ -194,10 +168,6 @@ def load(config_path: Path | None = None) -> MuninConfig:
         recall_rrf_k=int(resolved["recall_rrf_k"]),
         recall_mmr_enabled=bool(resolved["recall_mmr_enabled"]),
         recall_mmr_lambda=float(resolved["recall_mmr_lambda"]),
-        remember_dedup_enabled=bool(resolved["remember_dedup_enabled"]),
-        remember_dedup_threshold=float(resolved["remember_dedup_threshold"]),
-        remember_supersede_enabled=bool(resolved["remember_supersede_enabled"]),
-        remember_supersede_threshold=float(resolved["remember_supersede_threshold"]),
         recall_include_history=bool(resolved["recall_include_history"]),
         recall_rerank_enabled=bool(resolved["recall_rerank_enabled"]),
         rerank_url=str(resolved["rerank_url"]),

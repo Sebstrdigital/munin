@@ -1,5 +1,11 @@
 You are wrapping up a coding session. Review what happened and decide what is worth remembering for future sessions.
 
+For unfinished work, use `save_handoff` with the explicit project and stable task
+ID. Include current state, next action, blockers, and evidence references. Use its
+current revision when updating. Call `complete_handoff` when work is finished.
+Checkpoint at meaningful milestones and task switches; session end is only a
+best-effort fallback and cannot protect work after an interruption.
+
 ## Your task
 
 Call the `remember` tool **0–3 times** — only for thoughts that will genuinely help a future session pick up where this one left off.

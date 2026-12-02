@@ -10,6 +10,8 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from psycopg.errors import RaiseException, UniqueViolation
+
 from munin.core import scope as _scope
 from munin.core.config import MuninConfig, load
 from munin.core.db import get_pool
@@ -143,6 +145,14 @@ class ThoughtResult:
     fused_score: float
     created_at: datetime
     rerank_score: float | None = None
+    superseded_by: UUID | None = None
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+
+    @property
+    def status(self) -> str:
+        """Lifecycle status, independent of retrieval mode."""
+        return "live" if self.superseded_by is None and self.valid_to is None else "retired"
 
 
 def _recall_history(
@@ -177,7 +187,8 @@ def _recall_history(
                 "SELECT id, content, project, scope, tags, metadata,"
                 " (1 - (embedding <=> %s::vector))::float AS similarity,"
                 " created_at, updated_at,"
-                " (1 - (embedding <=> %s::vector))::double precision AS score"
+                " (1 - (embedding <=> %s::vector))::double precision AS score,"
+                " superseded_by, valid_from, valid_to"
                 " FROM thoughts"
                 " WHERE project = %s"
                 " AND (%s::text IS NULL OR scope = %s)"
@@ -208,6 +219,9 @@ def _recall_history(
                         similarity=float(row[6]),
                         fused_score=float(row[9]),
                         created_at=row[7],
+                        superseded_by=row[10],
+                        valid_from=row[11],
+                        valid_to=row[12],
                     )
                 )
 
@@ -490,6 +504,11 @@ class Thought:
     valid_from: datetime | None = None
     valid_to: datetime | None = None
 
+    @property
+    def status(self) -> str:
+        """Lifecycle status for direct and history lookups."""
+        return "live" if self.superseded_by is None and self.valid_to is None else "retired"
+
 
 def list_projects(
     *, config: MuninConfig | None = None
@@ -571,7 +590,7 @@ def remember(
         config: Optional config override; uses load() if not provided.
 
     Returns:
-        UUID of the inserted (or upserted) thought row.
+        UUID of the new thought or the exact live duplicate in this project.
 
     Raises:
         MuninError: If project cannot be determined.
@@ -585,11 +604,13 @@ def remember(
         )
 
     resolved_tags: list[str] = tags if tags is not None else []
-    resolved_metadata: dict[str, Any] = metadata if metadata is not None else {}
+    resolved_metadata: dict[str, Any] = dict(metadata) if metadata is not None else {}
 
     # P3-1: heading param takes precedence; fall back to metadata['heading'] so
     # callers that already store heading in metadata get context without changes.
     resolved_heading: str | None = heading or resolved_metadata.get("heading")
+    if heading is not None:
+        resolved_metadata["heading"] = heading
 
     # P3-1: build contextual prefixed text for the embedder.  The raw *content*
     # is what gets stored in the DB and returned by recall/show — the prefix is
@@ -610,122 +631,102 @@ def remember(
     # DR-003: fixed-precision formatting avoids repr() emitting 'nan'/'inf'.
     embedding_str = "[" + ",".join(f"{v:.8g}" for v in vec) + "]"
 
+    return _lifecycle_write(
+        "SELECT upsert_thought(%s, %s::vector, %s, %s, %s, %s::jsonb)",
+        (
+            content,
+            embedding_str,
+            resolved_project,
+            scope,
+            resolved_tags,
+            json.dumps(resolved_metadata),
+        ),
+        cfg,
+    )
+
+
+def replace(
+    thought_id: UUID | str,
+    content: str,
+    *,
+    project: str | None = None,
+    config: MuninConfig | None = None,
+) -> UUID:
+    """Atomically replace a live ID, inheriting its scope, tags, and metadata.
+
+    Retired, missing, cross-project, and conflicting IDs raise MuninError.
+    Replacing content with itself is a race-checked no-op. No other live thought
+    is merged or retired. The previous row remains available to show/history.
+    """
+    cfg = config if config is not None else load()
+    resolved_project = project or _scope.current_project()
+    if resolved_project is None:
+        raise MuninError(
+            "project could not be determined; pass project= or run from inside a git repo"
+        )
+    uid = thought_id if isinstance(thought_id, UUID) else UUID(str(thought_id))
+    original = show(uid, config=cfg)
+    if original is None or original.project != resolved_project:
+        raise MuninError("thought not found in project")
+    if original.status != "live":
+        raise MuninError("thought is retired; replacement requires a live ID")
+    vec = embed(
+        build_embed_text(
+            content,
+            project=resolved_project,
+            scope=original.scope,
+            tags=original.tags,
+            heading=original.metadata.get("heading"),
+        ),
+        config=cfg,
+    )
+    embedding_str = "[" + ",".join(f"{v:.8g}" for v in vec) + "]"
+    return _lifecycle_write(
+        "SELECT replace_thought(%s, %s, %s::vector, %s)",
+        (uid, content, embedding_str, resolved_project),
+        cfg,
+    )
+
+
+def restore(
+    thought_id: UUID | str,
+    *,
+    project: str | None = None,
+    config: MuninConfig | None = None,
+) -> UUID:
+    """Copy a retired ID into a new live version without changing its successor.
+
+    Reuses the stored embedding. New metadata records restored_from; all original
+    history stays untouched. Already-live IDs and exact live conflicts fail.
+    """
+    cfg = config if config is not None else load()
+    resolved_project = project or _scope.current_project()
+    if resolved_project is None:
+        raise MuninError(
+            "project could not be determined; pass project= or run from inside a git repo"
+        )
+    uid = thought_id if isinstance(thought_id, UUID) else UUID(str(thought_id))
+    return _lifecycle_write(
+        "SELECT restore_thought(%s, %s)", (uid, resolved_project), cfg
+    )
+
+
+def _lifecycle_write(sql: str, params: tuple[Any, ...], cfg: MuninConfig) -> UUID:
+    """Execute a lifecycle RPC; database exceptions roll the transaction back."""
     pool = get_pool(cfg)
     pool.open(wait=True)
-
-    # P2-1 / P2-2: Similarity gate — ANN-check top-1 in-project neighbour.
-    #
-    # The two behaviours share a single ANN query and act on the result by
-    # similarity band:
-    #
-    #   cosine >= dedup_threshold  (default 0.95)
-    #       → NOOP / dedup skip: the new thought is virtually identical to the
-    #         existing one.  Return the existing id without inserting.
-    #         (P2-1 — requires remember_dedup_enabled)
-    #
-    #   supersede_threshold <= cosine < dedup_threshold  (default 0.80–0.95)
-    #       → Supersession: the new thought is a real update that conflicts with
-    #         the older one.  Insert the new thought first, then retire the old
-    #         row by setting superseded_by = new.id.  The retired row stays in
-    #         the DB but is excluded from default recall (match_thoughts WHERE
-    #         superseded_by IS NULL added in sql/010).
-    #         (P2-2 — requires remember_supersede_enabled)
-    #
-    #   cosine < supersede_threshold
-    #       → Genuinely new thought — insert without touching any existing row.
-    #
-    # When both flags are OFF, skip straight to insert (prior behaviour).
-    # When only dedup is ON: exact-ish duplicates are skipped; similar-but-new
-    # thoughts insert without superseding (safe degradation).
-    # When only supersede is ON: the dedup check is bypassed; similar thoughts
-    # still insert, and the old row is retired if in range.
-    _ann_neighbour: Any = None
-    if cfg.remember_dedup_enabled or cfg.remember_supersede_enabled:
+    try:
         with pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, 1 - (embedding <=> %s::vector) AS cosine"
-                    " FROM thoughts"
-                    " WHERE project = %s"
-                    " AND superseded_by IS NULL"
-                    " AND valid_to IS NULL"
-                    " ORDER BY embedding <=> %s::vector"
-                    " LIMIT 1",
-                    (embedding_str, resolved_project, embedding_str),
-                )
-                _ann_neighbour = cur.fetchone()
-
-    if _ann_neighbour is not None:
-        neighbour_id = UUID(str(_ann_neighbour[0]))
-        cosine = float(_ann_neighbour[1])
-
-        # P2-1: exact-ish duplicate — skip insert entirely.
-        if cfg.remember_dedup_enabled and cosine >= cfg.remember_dedup_threshold:
-            logger.info(
-                "remember: dedup skip — new thought is near-duplicate of %s"
-                " (cosine=%.4f >= threshold=%.4f); project=%s",
-                neighbour_id, cosine, cfg.remember_dedup_threshold, resolved_project,
-            )
-            return neighbour_id
-
-        # P2-2: similar-but-different — insert new thought, then retire the old.
-        # Fires when cosine falls in [supersede_threshold, dedup_threshold).
-        # The upper bound (< dedup_threshold) is enforced unconditionally so that
-        # a near-identical restatement (cosine >= dedup_threshold) is always a
-        # dedup no-op, never a supersession — regardless of which flags are on.
-        _will_supersede = (
-            cfg.remember_supersede_enabled
-            and cosine >= cfg.remember_supersede_threshold
-            and cosine < cfg.remember_dedup_threshold
-        )
-    else:
-        neighbour_id = None
-        cosine = 0.0
-        _will_supersede = False
-
-    # P2-fix(4): upsert + supersession UPDATE share a single connection/transaction
-    # so a crash between them cannot leave both rows live.  This also reduces the
-    # per-remember connection churn from 3 connections to 2 (ANN + insert/retire).
-    with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT upsert_thought(%s, %s::vector, %s, %s, %s, %s::jsonb)",
-                (
-                    content,
-                    embedding_str,
-                    resolved_project,
-                    scope,
-                    resolved_tags,
-                    json.dumps(resolved_metadata),
-                ),
-            )
-            row = cur.fetchone()
-
-            if row is None:
-                raise MuninError("upsert_thought returned no row")
-            new_id = UUID(str(row[0]))
-
-            # P2-2: retire the superseded row atomically in the same transaction.
-            # P2-3: stamp valid_to=now() so bitemporal queries exclude expired rows.
-            # F6: guard with AND superseded_by IS NULL so two concurrent remember()
-            # calls cannot double-retire the same row if both see it as the ANN
-            # neighbour before either completes the UPDATE.
-            if _will_supersede and neighbour_id is not None and neighbour_id != new_id:
-                cur.execute(
-                    "UPDATE thoughts"
-                    " SET superseded_by = %s, valid_to = now()"
-                    " WHERE id = %s AND superseded_by IS NULL",
-                    (new_id, neighbour_id),
-                )
-                logger.info(
-                    "remember: superseded %s with %s"
-                    " (cosine=%.4f in [%.4f, %.4f)); project=%s",
-                    neighbour_id, new_id,
-                    cosine, cfg.remember_supersede_threshold, cfg.remember_dedup_threshold,
-                    resolved_project,
-                )
-
-    return new_id
+                cur.execute(sql, params)
+                row = cur.fetchone()
+                if row is None:
+                    raise MuninError("lifecycle operation returned no row")
+                return UUID(str(row[0]))
+    except RaiseException as exc:
+        raise MuninError(str(exc).splitlines()[0]) from exc
+    except UniqueViolation as exc:
+        raise MuninError("lifecycle operation conflicts with existing live content") from exc
 
 
 def forget(

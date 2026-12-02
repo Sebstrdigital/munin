@@ -5,45 +5,19 @@ Run: MUNIN_PG_DB=munin_test pytest tests/integration/test_bitemporal.py -v
 """
 from __future__ import annotations
 
+from dataclasses import replace as config_replace
+
 from munin.core.config import MuninConfig
 from munin.core.db import get_pool
-from munin.core.memory import recall, remember
+from munin.core.memory import recall, remember, replace
 
 # ---------------------------------------------------------------------------
 # Config helpers
 # ---------------------------------------------------------------------------
 
-def _cfg_supersede_on(base: MuninConfig) -> MuninConfig:
-    """Config with supersession at a low threshold so tests reliably trigger it."""
-    return MuninConfig(
-        db_url=base.db_url,
-        embed_url=base.embed_url,
-        embed_dim=base.embed_dim,
-        default_limit=base.default_limit,
-        embed_batch_size=base.embed_batch_size,
-        # Dedup at 0.9999 so we never short-circuit to the exact-dup path.
-        remember_dedup_enabled=True,
-        remember_dedup_threshold=0.9999,
-        remember_supersede_enabled=True,
-        remember_supersede_threshold=0.30,
-    )
-
-
 def _cfg_history_on(base: MuninConfig) -> MuninConfig:
-    """Same as supersede_on but also sets recall_include_history=True."""
-    cfg = _cfg_supersede_on(base)
-    return MuninConfig(
-        db_url=cfg.db_url,
-        embed_url=cfg.embed_url,
-        embed_dim=cfg.embed_dim,
-        default_limit=cfg.default_limit,
-        embed_batch_size=cfg.embed_batch_size,
-        remember_dedup_enabled=cfg.remember_dedup_enabled,
-        remember_dedup_threshold=cfg.remember_dedup_threshold,
-        remember_supersede_enabled=cfg.remember_supersede_enabled,
-        remember_supersede_threshold=cfg.remember_supersede_threshold,
-        recall_include_history=True,
-    )
+    """Enable explicit history retrieval without changing ranking defaults."""
+    return config_replace(base, recall_include_history=True)
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +29,7 @@ class TestBitemporal:
 
     def test_superseded_thought_has_valid_to_set(self, cfg: MuninConfig) -> None:
         """(a) When a thought is superseded, its valid_to is stamped with now()."""
-        scfg = _cfg_supersede_on(cfg)
+        scfg = cfg
         proj = "pytest_bitemporal"
 
         old_id = remember(
@@ -63,7 +37,8 @@ class TestBitemporal:
             project=proj,
             config=scfg,
         )
-        _new_id = remember(
+        _new_id = replace(
+            old_id,
             "We store sessions in Redis with a 48-hour TTL",
             project=proj,
             config=scfg,
@@ -88,7 +63,7 @@ class TestBitemporal:
         self, cfg: MuninConfig
     ) -> None:
         """(a-cont) Default recall must NOT return a thought with valid_to set."""
-        scfg = _cfg_supersede_on(cfg)
+        scfg = cfg
         proj = "pytest_bitemporal"
 
         old_id = remember(
@@ -96,7 +71,8 @@ class TestBitemporal:
             project=proj,
             config=scfg,
         )
-        new_id = remember(
+        new_id = replace(
+            old_id,
             "The API rate limit is 500 requests per minute",
             project=proj,
             config=scfg,
@@ -114,7 +90,7 @@ class TestBitemporal:
 
     def test_history_mode_includes_expired_thought(self, cfg: MuninConfig) -> None:
         """(b) History mode returns rows with valid_to set alongside live rows."""
-        scfg = _cfg_supersede_on(cfg)
+        scfg = cfg
         hist_cfg = _cfg_history_on(cfg)
         proj = "pytest_bitemporal"
 
@@ -123,7 +99,8 @@ class TestBitemporal:
             project=proj,
             config=scfg,
         )
-        new_id = remember(
+        new_id = replace(
+            old_id,
             "Database backups run hourly",
             project=proj,
             config=scfg,
@@ -152,7 +129,7 @@ class TestBitemporal:
 
     def test_history_mode_via_param_override(self, cfg: MuninConfig) -> None:
         """(b-ext) include_history=True param overrides the config flag."""
-        scfg = _cfg_supersede_on(cfg)
+        scfg = cfg
         proj = "pytest_bitemporal"
 
         old_id = remember(
@@ -160,7 +137,8 @@ class TestBitemporal:
             project=proj,
             config=scfg,
         )
-        _new_id = remember(
+        _new_id = replace(
+            old_id,
             "Logging level is WARNING in production",
             project=proj,
             config=scfg,

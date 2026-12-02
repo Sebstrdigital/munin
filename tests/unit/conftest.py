@@ -12,9 +12,14 @@ from unittest.mock import MagicMock
 
 
 def _stub_psycopg_pool() -> None:
-    """Insert a minimal psycopg_pool stub into sys.modules if absent."""
+    """Use the real pool when installed; stub only in minimal environments."""
     if "psycopg_pool" in sys.modules:
         return
+    try:
+        __import__("psycopg_pool")
+        return
+    except ImportError:
+        pass
 
     stub = types.ModuleType("psycopg_pool")
 

@@ -130,8 +130,6 @@ _CFG_NO_DEDUP = MuninConfig(
     embed_dim=768,
     default_limit=10,
     embed_batch_size=32,
-    remember_dedup_enabled=False,
-    remember_supersede_enabled=False,
 )
 
 

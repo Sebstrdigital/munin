@@ -7,6 +7,7 @@ import os
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -15,6 +16,8 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from munin.core import handoff as _handoff
+from munin.core import memory as _memory
 from munin.core.config import load as _load_config
 from munin.core.db import get_pool as _get_pool
 from munin.core.embed import embed as _embed
@@ -34,6 +37,9 @@ app = typer.Typer(name="munin", help="Local memory store for coding agents.")
 
 completion_app = typer.Typer(name="completion", help="Manage shell completion scripts.")
 app.add_typer(completion_app)
+
+handoff_app = typer.Typer(name="handoff", help="Manage project task handoffs.")
+app.add_typer(handoff_app)
 
 
 def _handle_error(e: Exception) -> NoReturn:
@@ -128,10 +134,16 @@ def recall(
     limit: Annotated[int, typer.Option("--limit", "-l", help="Max results.")] = 10,
     threshold: Annotated[float, typer.Option("--threshold", help="Min similarity score.")] = 0.0,
     json_output: Annotated[bool, typer.Option("--json", help="Output as JSON array.")] = False,
+    include_history: Annotated[
+        bool, typer.Option("--history", help="Include retired memories.")
+    ] = False,
 ) -> None:
     """Search stored memories by semantic similarity."""
     try:
-        results = _recall(query, project=project, scope=scope, limit=limit, threshold=threshold)
+        results = _recall(
+            query, project=project, scope=scope, limit=limit, threshold=threshold,
+            include_history=include_history,
+        )
     except Exception as e:
         _handle_error(e)
 
@@ -145,8 +157,13 @@ def recall(
                         "project": r.project,
                         "scope": r.scope,
                         "tags": r.tags,
+                        "metadata": r.metadata,
                         "similarity": r.similarity,
                         "created_at": r.created_at.isoformat(),
+                        "status": r.status,
+                        "valid_from": r.valid_from.isoformat() if r.valid_from else None,
+                        "superseded_by": str(r.superseded_by) if r.superseded_by else None,
+                        "valid_to": r.valid_to.isoformat() if r.valid_to else None,
                     }
                     for r in results
                 ],
@@ -160,18 +177,20 @@ def recall(
     table.add_column("#", style="dim", width=3)
     table.add_column("sim", width=6)
     table.add_column("project/scope", style="dim")
+    table.add_column("id")
+    if include_history:
+        table.add_column("status")
     table.add_column("content")
 
     for idx, r in enumerate(results, start=1):
         proj_scope = r.project if not r.scope else f"{r.project}/{r.scope}"
         raw = r.content.replace("\n", " ")
         truncated = raw[:120] + "\u2026" if len(raw) > 120 else raw
-        table.add_row(
-            str(idx),
-            f"{r.similarity:.3f}",
-            proj_scope,
-            f"[bold]{truncated}[/bold]",
-        )
+        cells = [str(idx), f"{r.similarity:.3f}", proj_scope, str(r.id)]
+        if include_history:
+            cells.append(r.status)
+        cells.append(f"[bold]{truncated}[/bold]")
+        table.add_row(*cells)
 
     console.print(table)
 
@@ -229,6 +248,10 @@ def show(
                     "metadata": thought.metadata,
                     "created_at": thought.created_at.isoformat(),
                     "updated_at": thought.updated_at.isoformat(),
+                    "status": thought.status,
+                    "superseded_by": str(thought.superseded_by) if thought.superseded_by else None,
+                    "valid_from": thought.valid_from.isoformat() if thought.valid_from else None,
+                    "valid_to": thought.valid_to.isoformat() if thought.valid_to else None,
                 }
             )
         )
@@ -241,6 +264,10 @@ def show(
         typer.echo(f"Created:  {thought.created_at.isoformat()}")
         typer.echo(f"Updated:  {thought.updated_at.isoformat()}")
         typer.echo(f"Metadata: {json.dumps(thought.metadata)}")
+        typer.echo(f"Status:   {thought.status}")
+        typer.echo(f"Superseded by: {thought.superseded_by}")
+        typer.echo(f"Valid from: {thought.valid_from}")
+        typer.echo(f"Valid to:   {thought.valid_to}")
 
 
 @app.command()
@@ -265,6 +292,97 @@ def forget(
         raise typer.Exit(code=1)
 
     typer.echo(f"Deleted {thought_id}")
+
+
+@app.command("replace")
+def replace_cmd(
+    thought_id: str,
+    content: str,
+    project: Annotated[str, typer.Option("--project", "-p")],
+) -> None:
+    """Replace a live memory explicitly, preserving its history."""
+    try:
+        typer.echo(str(_memory.replace(thought_id, content, project=project)))
+    except Exception as e:
+        _handle_error(e)
+
+
+@app.command("restore")
+def restore_cmd(
+    thought_id: str,
+    project: Annotated[str, typer.Option("--project", "-p")],
+) -> None:
+    """Restore a retired memory as a new live version."""
+    try:
+        typer.echo(str(_memory.restore(thought_id, project=project)))
+    except Exception as e:
+        _handle_error(e)
+
+
+def _print_handoff(value: object) -> None:
+    print(json.dumps(
+        value, default=lambda obj: obj.isoformat() if hasattr(obj, "isoformat") else str(obj)
+    ))
+
+
+@handoff_app.command("list")
+def handoff_list(
+    project: Annotated[str, typer.Option("--project", "-p")],
+    include_completed: Annotated[bool, typer.Option("--all")] = False,
+) -> None:
+    """List handoffs for a project without semantic search."""
+    try:
+        _print_handoff([asdict(item) for item in _handoff.list_handoffs(
+            project, include_completed=include_completed
+        )])
+    except Exception as e:
+        _handle_error(e)
+
+
+@handoff_app.command("get")
+def handoff_get(
+    task_id: str,
+    project: Annotated[str, typer.Option("--project", "-p")],
+) -> None:
+    """Get a handoff by exact project and task ID."""
+    try:
+        item = _handoff.get_handoff(project, task_id)
+        if item is None:
+            raise ValueError("handoff not found")
+        _print_handoff(asdict(item))
+    except Exception as e:
+        _handle_error(e)
+
+
+@handoff_app.command("save")
+def handoff_save(
+    task_id: str,
+    content: str,
+    project: Annotated[str, typer.Option("--project", "-p")],
+    revision: Annotated[int | None, typer.Option("--revision")] = None,
+) -> None:
+    """Create a handoff or update it using its current revision."""
+    try:
+        _print_handoff(asdict(_handoff.save_handoff(
+            project, task_id, content, expected_revision=revision
+        )))
+    except Exception as e:
+        _handle_error(e)
+
+
+@handoff_app.command("complete")
+def handoff_complete(
+    task_id: str,
+    project: Annotated[str, typer.Option("--project", "-p")],
+    revision: Annotated[int, typer.Option("--revision")],
+) -> None:
+    """Complete a handoff using its current revision."""
+    try:
+        _print_handoff(asdict(_handoff.complete_handoff(
+            project, task_id, expected_revision=revision
+        )))
+    except Exception as e:
+        _handle_error(e)
 
 
 def _print_import_summary(imported: int, skipped: int, failed: int, json_output: bool) -> None:

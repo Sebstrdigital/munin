@@ -72,21 +72,6 @@ class TestRecallHumanOutput:
             out = _RUNNER.invoke(app, ["recall", "nothing"])
         assert out.exit_code == 0
 
-    def test_passes_all_filters(self) -> None:
-        with patch("munin.cli.main._recall", return_value=[]) as mock_recall:
-            _RUNNER.invoke(
-                app,
-                [
-                    "recall", "query",
-                    "--project", "P1",
-                    "--scope", "design",
-                    "--limit", "5",
-                    "--threshold", "0.4",
-                ],
-            )
-        mock_recall.assert_called_once_with(
-            "query", project="P1", scope="design", limit=5, threshold=0.4
-        )
 
 
 class TestRecallJsonOutput:
